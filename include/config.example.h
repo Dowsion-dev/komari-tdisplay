@@ -24,3 +24,5 @@
 #define SCREEN_ROTATION 1
 // 数据刷新间隔（毫秒）
 #define REFRESH_MS      1000
+// 息屏后多少分钟自动关机（深度睡眠），0 = 不自动关机
+#define SCREEN_OFF_POWER_DOWN_MIN 30

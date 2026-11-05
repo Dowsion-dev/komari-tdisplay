@@ -10,6 +10,9 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <TFT_eSPI.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
 #include <time.h>
 #include <vector>
 #include <algorithm>
@@ -38,6 +41,9 @@
 #endif
 #ifndef SCREEN_ROTATION
 #define SCREEN_ROTATION 1
+#endif
+#ifndef SCREEN_OFF_POWER_DOWN_MIN
+#define SCREEN_OFF_POWER_DOWN_MIN 30
 #endif
 #ifndef REFRESH_MS
 #define REFRESH_MS 1000
@@ -87,6 +93,7 @@ struct Node {
 static std::vector<Node> nodes;
 static SemaphoreHandle_t dataMutex;
 static volatile int current = 0;
+static volatile bool netPaused = false;  // 息屏时暂停请求
 static String lastError;
 static uint32_t lastOkMs = 0;
 static String savedUuid;
@@ -316,6 +323,10 @@ static bool fetchStatus(String &err) {
 static void netTask(void *) {
   uint32_t lastNodes = 0;
   for (;;) {
+    if (netPaused) {
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
     uint32_t start = millis();
     bool ok = true;
     String err;
@@ -574,13 +585,14 @@ static void drawDashboard() {
 struct Button {
   int pin;
   uint32_t longMs;
-  Button(int p, uint32_t l) : pin(p), longMs(l) {}
+  uint32_t midMs;  // 大于 0 时，按住超过 midMs 但没到 longMs 就松开，算作中按
+  Button(int p, uint32_t l, uint32_t m = 0) : pin(p), longMs(l), midMs(m) {}
   bool down = false;
   uint32_t since = 0;
   bool longFired = false;
 };
-static Button btnPrev{PIN_BTN_PREV, 700};    // KEY：长按 0.7 秒切换亮度
-static Button btnNext{PIN_BTN_NEXT, 3000};   // BOOT：长按 3 秒进入配网
+static Button btnPrev{PIN_BTN_PREV, 3000, 700};  // KEY：按 0.7 秒松开切换亮度，长按 3 秒关机
+static Button btnNext{PIN_BTN_NEXT, 3000};       // BOOT：长按 3 秒进入配网
 
 static void setBrightness(int i) {
   brightnessIdx = i % sizeof(BRIGHTNESS);
@@ -596,7 +608,7 @@ static void switchNode(int delta) {
   xSemaphoreGive(dataMutex);
 }
 
-// 返回 1 = 短按，2 = 长按
+// 返回 1 = 短按，2 = 长按（按住期间触发），3 = 中按（松开时触发）
 static int pollButton(Button &b) {
   bool pressed = digitalRead(b.pin) == LOW;
   uint32_t now = millis();
@@ -610,9 +622,67 @@ static int pollButton(Button &b) {
     ev = 2;
   } else if (!pressed && b.down) {
     b.down = false;
-    if (!b.longFired && now - b.since > 30) ev = 1;
+    if (!b.longFired && now - b.since > 30) ev = (b.midMs && now - b.since >= b.midMs) ? 3 : 1;
   }
   return ev;
+}
+
+// 按键当前状态写入 Button，并让这次按压不再产生事件（比如用来唤醒的那一下）
+static void swallowPress(Button &b) {
+  b.down = digitalRead(b.pin) == LOW;
+  b.longFired = true;
+}
+
+// ---------------- 息屏 / 关机 ----------------
+static bool screenOff = false;
+static uint32_t screenOffAt = 0;
+
+static void setScreenOff(bool off) {
+  screenOff = off;
+  if (off) {
+    screenOffAt = millis();
+    netPaused = true;
+    ledcWrite(0, 0);
+    tft.writecommand(TFT_SLPIN);
+    WiFi.setSleep(WIFI_PS_MAX_MODEM);
+    setCpuFrequencyMhz(80);
+  } else {
+    setCpuFrequencyMhz(240);
+    WiFi.setSleep(WIFI_PS_MIN_MODEM);
+    tft.writecommand(TFT_SLPOUT);
+    delay(120);  // ST7789 退出睡眠后要等 120ms 才能接收数据
+    drawDashboard();
+    setBrightness(brightnessIdx);
+    netPaused = false;
+  }
+}
+
+// 这块板子没有硬件电源开关，「关机」就是深度睡眠，按 KEY 唤醒后重新启动
+[[noreturn]] static void enterDeepSleep() {
+  pinMode(PIN_POWER_ON, OUTPUT);
+  digitalWrite(PIN_POWER_ON, LOW);
+  pinMode(PIN_BL, OUTPUT);
+  digitalWrite(PIN_BL, LOW);
+  // 普通 IO 睡眠时会悬空，保持低电平才能确实切断屏幕供电
+  gpio_hold_en((gpio_num_t)PIN_POWER_ON);
+  gpio_hold_en((gpio_num_t)PIN_BL);
+  gpio_deep_sleep_hold_en();
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BTN_PREV, 0);
+  rtc_gpio_pullup_en((gpio_num_t)PIN_BTN_PREV);
+  rtc_gpio_pulldown_dis((gpio_num_t)PIN_BTN_PREV);
+  esp_deep_sleep_start();
+}
+
+[[noreturn]] static void powerOff() {
+  setBrightness(brightnessIdx);
+  drawMessage("Power off", "hold KEY 1s to turn on");
+  delay(800);
+  while (digitalRead(PIN_BTN_PREV) == LOW || digitalRead(PIN_BTN_NEXT) == LOW) delay(10);  // 没松手就睡会立刻被唤醒
+  ledcWrite(0, 0);
+  tft.writecommand(TFT_SLPIN);
+  delay(10);
+  ledcDetachPin(PIN_BL);
+  enterDeepSleep();
 }
 
 
@@ -853,7 +923,9 @@ static void drawPortal(const String &reason) {
     // 已配置过 WiFi（比如路由器临时断电）时，5 分钟没人连热点就重启重试
     if (cfgSsid.length() && millis() - lastClient > 5 * 60 * 1000) ESP.restart();
     if (restartAt && millis() > restartAt) ESP.restart();
-    if (pollButton(btnPrev) == 1 && cfgSsid.length()) ESP.restart();
+    int ep = pollButton(btnPrev);
+    if (ep == 1 && cfgSsid.length()) ESP.restart();
+    if (ep == 2) powerOff();
     pollButton(btnNext);
     if (millis() - lastDraw > 500) {
       lastDraw = millis();
@@ -865,10 +937,24 @@ static void drawPortal(const String &reason) {
 
 // ---------------- 入口 ----------------
 void setup() {
+  bool wokeByKey = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  if (wokeByKey) {
+    // 要按住约 1 秒才开机，防止放在包里被误触后耗电
+    rtc_gpio_deinit((gpio_num_t)PIN_BTN_PREV);
+    pinMode(PIN_BTN_PREV, INPUT_PULLUP);
+    uint32_t t = millis();
+    while (digitalRead(PIN_BTN_PREV) == LOW && millis() - t < 800) delay(10);
+    if (digitalRead(PIN_BTN_PREV) == HIGH) enterDeepSleep();
+  }
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)PIN_POWER_ON);
+  gpio_hold_dis((gpio_num_t)PIN_BL);
+
   pinMode(PIN_POWER_ON, OUTPUT);
   digitalWrite(PIN_POWER_ON, HIGH);
   pinMode(PIN_BTN_PREV, INPUT_PULLUP);
   pinMode(PIN_BTN_NEXT, INPUT_PULLUP);
+  if (wokeByKey) swallowPress(btnPrev);  // 开机那一下不算操作
   Serial.begin(115200);
 
   prefs.begin("komari", false);
@@ -922,8 +1008,42 @@ void setup() {
 }
 
 void loop() {
+  bool keyDown = digitalRead(PIN_BTN_PREV) == LOW, bootDown = digitalRead(PIN_BTN_NEXT) == LOW;
+
+  if (screenOff) {
+    static bool released = false;  // 按键组合松开后才接受唤醒
+    if (millis() - screenOffAt < 300) released = false;
+    if (!keyDown && !bootDown) released = true;
+    if (released && (keyDown || bootDown)) {
+      swallowPress(btnPrev);
+      swallowPress(btnNext);
+      setScreenOff(false);
+    } else if (SCREEN_OFF_POWER_DOWN_MIN > 0 && millis() - screenOffAt > SCREEN_OFF_POWER_DOWN_MIN * 60000UL) {
+      ledcDetachPin(PIN_BL);  // 屏幕已经睡了，不再提示，直接关机
+      enterDeepSleep();
+    }
+    delay(20);
+    return;
+  }
+
   int ep = pollButton(btnPrev);
   int en = pollButton(btnNext);
+
+  // 同时按下两个键：息屏
+  static uint32_t bothSince = 0;
+  if (keyDown && bootDown) {
+    if (!bothSince) bothSince = millis();
+    if (millis() - bothSince > 80) {
+      bothSince = 0;
+      swallowPress(btnPrev);
+      swallowPress(btnNext);
+      setScreenOff(true);
+      return;
+    }
+  } else {
+    bothSince = 0;
+  }
+
   if (ep == 1) switchNode(-1);
   if (en == 1) switchNode(+1);
   if (en == 2) {  // 长按 BOOT 3 秒：重启进入配网
@@ -932,7 +1052,8 @@ void loop() {
     delay(300);
     ESP.restart();
   }
-  if (ep == 2) {  // 长按 KEY 切换亮度
+  if (ep == 2) powerOff();  // 长按 KEY 3 秒
+  if (ep == 3) {  // 按住 KEY 0.7 秒再松开：切换亮度
     setBrightness(brightnessIdx + 1);
     prefs.putUChar("bl", brightnessIdx);
   }
