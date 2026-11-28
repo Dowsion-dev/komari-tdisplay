@@ -13,6 +13,7 @@
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
+#include <esp_wifi.h>
 #include <time.h>
 #include <vector>
 #include <algorithm>
@@ -110,6 +111,7 @@ struct WifiProfile {
 };
 static WifiProfile cfgWifi[2];
 static String cfgUrl, cfgKey;
+static void stopPriorityScan();
 
 static TFT_eSPI tft;
 static TFT_eSprite spr(&tft);
@@ -482,6 +484,31 @@ static void drawMessage(const String &title, const String &sub) {
   spr.pushSprite(0, 0);
 }
 
+// 与确认预览相同的 10x8 灰度图标：家庭 WiFi / 手机热点，无边框、无数字。
+static void drawWifiIndicator(int x, int y) {
+  static const uint8_t icon[2][80] = {
+    {0, 17, 153, 221, 237, 237, 221, 153, 17, 0, 77, 213, 149, 73, 76, 76, 73, 149, 213, 77, 223, 81, 85, 206, 213, 213, 206, 85, 81, 223, 5, 126, 227, 74, 77, 77, 74, 227, 126, 5, 0, 70, 62, 181, 227, 227, 181, 62, 70, 0, 4, 0, 73, 147, 1, 0, 147, 73, 0, 4, 0, 2, 0, 0, 143, 157, 0, 0, 3, 0, 0, 0, 4, 4, 197, 215, 4, 3, 0, 0},
+    {43, 210, 237, 241, 242, 238, 199, 28, 5, 2, 210, 128, 26, 13, 7, 7, 142, 180, 0, 3, 235, 6, 0, 75, 175, 184, 50, 229, 127, 0, 238, 33, 72, 229, 97, 84, 60, 217, 202, 146, 114, 209, 221, 76, 65, 94, 214, 118, 14, 236, 0, 86, 241, 51, 149, 175, 90, 0, 10, 233, 6, 0, 125, 195, 23, 7, 10, 29, 144, 191, 1, 5, 5, 159, 234, 241, 241, 231, 193, 30}
+  };
+  int profile = -1;
+  if (WiFi.status() == WL_CONNECTED) {
+    const String ssid = WiFi.SSID();
+    if (ssid == cfgWifi[0].ssid) profile = 0;
+    else if (!cfgWifi[1].ssid.isEmpty() && ssid == cfgWifi[1].ssid) profile = 1;
+  }
+  if (profile < 0) {
+    spr.drawFastHLine(x + 2, y + 4, 6, C_DIM);
+    return;
+  }
+  for (int i = 0; i < 80; ++i) {
+    const uint16_t a = icon[profile][i];
+    const uint16_t color = (((C_DIM >> 11) * a / 255) << 11) |
+                           ((((C_DIM >> 5) & 63) * a / 255) << 5) |
+                           ((C_DIM & 31) * a / 255);
+    spr.drawPixel(x + i % 10, y + i / 10, color);
+  }
+}
+
 static void drawDashboard() {
   xSemaphoreTake(dataMutex, portMAX_DELAY);
   if (nodes.empty()) {
@@ -509,7 +536,9 @@ static void drawDashboard() {
   char page[12];
   snprintf(page, sizeof page, "%d/%d", idx + 1, total);
   text(page, clockX, 7, C_PAGE, TR_DATUM, F_SMALL);
-  int titleW = clockX - textW(page, F_SMALL) - 10 - L;
+  const int wifiRight = clockX - textW(page, F_SMALL) - 8;
+  drawWifiIndicator(wifiRight - 10, 11);
+  int titleW = wifiRight - 10 - 8 - L;
   drawMarquee(nameMarquee, n.name, L, 6, titleW, C_FG);
 
   // ---- 第二行：CPU 型号（滚动）/ 在线 / 到期 ----
@@ -567,6 +596,7 @@ static void drawDashboard() {
   tx += 76;
   arrow(tx, 151, false, C_DIM);
   text(fmtBytes(n.totalUp), tx + 10, 151, C_DIM);
+
 
   spr.drawFastVLine(panelX - 4, 104, 62, C_FAINT);
   text("PING", panelX + 4, 112, C_DIM);
@@ -650,6 +680,7 @@ static uint32_t screenOffAt = 0;
 static void setScreenOff(bool off) {
   screenOff = off;
   if (off) {
+    stopPriorityScan();
     screenOffAt = millis();
     netPaused = true;
     ledcWrite(0, 0);
@@ -758,7 +789,7 @@ details{margin-top:20px;border-top:1px solid #222;padding-top:12px}summary{color
 <input type="password" id="p" name="pass" autocomplete="off">
 <div class="chk"><input type="checkbox" id="sp" onclick="document.getElementById('p').type=this.checked?'text':'password'"><label for="sp" style="margin:0">显示密码</label></div>
 <div class="chk"><input type="checkbox" name="open" id="open" value="1"><label for="open" style="margin:0">开放网络（清除该网络密码）</label></div>
-<label for="s2">备用 WiFi（手机热点，可留空）</label>
+<label for="s2">热点（可留空）</label>
 <select id="s2" name="ssid2" onchange="sel(1)"><option value="">扫描中…</option></select>
 <input type="text" class="manual" id="m2" name="manual2" placeholder="手动输入手机热点名称">
 <label for="p2">备用 WiFi 密码</label>
@@ -787,7 +818,7 @@ function sel(i){
 slots.forEach((slot,i)=>slot[1].addEventListener('input',()=>sel(i)));
 function fillSlot(i,list,current){
   const [s,m]=slots[i];s.innerHTML='';
-  if(i===1){const o=document.createElement('option');o.value='';o.textContent='不使用备用网络';s.appendChild(o)}
+  if(i===1){const o=document.createElement('option');o.value='';o.textContent='不使用热点';s.appendChild(o)}
   let hit=false;
   for(const n of list){
     const o=document.createElement('option');o.value=n.s;
@@ -1025,22 +1056,107 @@ static void drawPortal(const String &reason) {
   }
 }
 
-// 只由主循环操作连接，网络任务继续负责 RPC。连接成功后保持当前网络。
+// 只由主循环管理连接与后台扫描；息屏期间暂停优先网络检查。
+static const uint32_t PRIORITY_CHECK_MS = 5 * 60 * 1000UL;
 static int wifiAttempt = -1;
 static uint32_t wifiAttemptAt = 0;
+static uint32_t priorityCheckAt = 0;
+static bool priorityScanRunning = false;
+
+// Arduino 2.0.17 的 scanNetworks 未清零 wifi_scan_config_t，并用驻留时间推算超时。
+// 显式初始化后台扫描参数，沿用 Arduino 的事件/结果缓存，避免与其扫描完成处理争用。
+class PriorityWifiScan : public WiFiScanClass, public WiFiGenericClass {
+ public:
+  static int start() {
+    if (getStatusBits() & WIFI_SCANNING_BIT) return WIFI_SCAN_FAILED;
+    WiFi.scanDelete();
+    wifi_scan_config_t config = {};
+    config.show_hidden = true;
+    config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    config.scan_time.active.min = 40;
+    config.scan_time.active.max = 80;
+    config.home_chan_dwell_time = 30;
+    _scanAsync = true;
+    _scanTimeout = 15000;
+    _scanStarted = millis();
+    if (!_scanStarted) ++_scanStarted;
+    clearStatusBits(WIFI_SCAN_DONE_BIT);
+    setStatusBits(WIFI_SCANNING_BIT);
+    esp_err_t err = esp_wifi_scan_start(&config, false);
+    if (err == ESP_OK) return WIFI_SCAN_RUNNING;
+    clearStatusBits(WIFI_SCANNING_BIT);
+    _scanStarted = 0;
+    return WIFI_SCAN_FAILED;
+  }
+  static void cancel() {
+    esp_wifi_scan_stop();
+    clearStatusBits(WIFI_SCANNING_BIT | WIFI_SCAN_DONE_BIT);
+    _scanStarted = 0;
+    WiFi.scanDelete();
+  }
+};
+
+static void stopPriorityScan() {
+  if (!priorityScanRunning) return;
+  PriorityWifiScan::cancel();
+  priorityScanRunning = false;
+  priorityCheckAt = millis();
+}
+
+static void beginWifiAttempt() {
+  stopPriorityScan();
+  WiFi.disconnect();
+  WiFi.begin(cfgWifi[wifiAttempt].ssid.c_str(), cfgWifi[wifiAttempt].pass.c_str());
+  wifiAttemptAt = millis();
+}
+
+static void checkPriorityWifi() {
+  if (!priorityScanRunning) {
+    if (millis() - priorityCheckAt < PRIORITY_CHECK_MS) return;
+    priorityCheckAt = millis();
+    // 异步扫描所有信道并匹配家庭 SSID，不主动断开当前热点连接。
+    int result = PriorityWifiScan::start();
+    priorityScanRunning = result != WIFI_SCAN_FAILED;
+    return;
+  }
+  int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_RUNNING) return;
+  if (count == WIFI_SCAN_FAILED) {
+    stopPriorityScan();
+    return;
+  }
+  bool found = false;
+  for (int i = 0; i < count; i++)
+    if (WiFi.SSID(i) == cfgWifi[0].ssid) found = true;
+  WiFi.scanDelete();
+  priorityScanRunning = false;
+  priorityCheckAt = millis();
+  if (found) {
+    wifiAttempt = 0;
+    beginWifiAttempt();
+  }
+}
 
 static bool maintainWifi() {
-  if (WiFi.status() == WL_CONNECTED) {
+  // 切换后可能短暂收到旧连接状态，只有目标 SSID 连上才结束本次尝试。
+  if (WiFi.status() == WL_CONNECTED &&
+      (wifiAttempt < 0 || WiFi.SSID() == cfgWifi[wifiAttempt].ssid)) {
+    if (wifiAttempt >= 0) priorityCheckAt = millis();
     wifiAttempt = -1;
+    if (WiFi.SSID() == cfgWifi[0].ssid) {
+      stopPriorityScan();
+      priorityCheckAt = millis();
+    } else {
+      checkPriorityWifi();
+    }
     return true;
   }
+  stopPriorityScan();
   if (wifiAttempt >= 0 && millis() - wifiAttemptAt < 20000) return true;
   ++wifiAttempt;
   while (wifiAttempt < 2 && cfgWifi[wifiAttempt].ssid.isEmpty()) ++wifiAttempt;
   if (wifiAttempt == 2) return false;
-  WiFi.disconnect();
-  WiFi.begin(cfgWifi[wifiAttempt].ssid.c_str(), cfgWifi[wifiAttempt].pass.c_str());
-  wifiAttemptAt = millis();
+  beginWifiAttempt();
   return true;
 }
 

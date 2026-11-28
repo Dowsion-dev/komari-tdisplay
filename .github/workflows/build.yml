@@ -13,6 +13,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "tests/**"
       - "include/**"
       - "platformio.ini"
       - ".github/workflows/build.yml"
@@ -46,6 +47,9 @@ jobs:
 
       - name: Use generic config
         run: cp include/config.example.h include/config.h
+
+      - name: Test WiFi reconnection
+        run: python tests/test_wifi_reconnect.py
 
       - name: Build
         run: pio run
@@ -90,7 +94,7 @@ jobs:
 
           两个文件的烧写地址不同，不要弄混。详细说明见 [README](https://github.com/${GITHUB_REPOSITORY}#下载固件)。
 
-          这是通用固件，不含任何 WiFi 或面板配置。首次开机会进入屏幕配网：手机扫屏幕上的二维码连接热点 \`Komari-Setup-XXXX\`，在弹出的网页里选择 WiFi、输入密码并填写 Komari 面板地址。
+          这是通用固件，不含任何 WiFi 或面板配置。首次开机会进入屏幕配网：手机扫屏幕上的二维码连接热点 \`Komari-Setup-XXXX\`，在弹出的网页里填写优先 WiFi 和可选热点的名称、密码，以及 Komari 面板地址。
 
           ## 烧录
 
