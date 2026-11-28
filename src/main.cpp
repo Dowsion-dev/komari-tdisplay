@@ -13,6 +13,7 @@
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <esp_sleep.h>
+#include <esp_wifi.h>
 #include <time.h>
 #include <vector>
 #include <algorithm>
@@ -29,6 +30,12 @@
 #endif
 #ifndef WIFI_PASSWORD
 #define WIFI_PASSWORD ""
+#endif
+#ifndef WIFI_SSID_2
+#define WIFI_SSID_2 ""
+#endif
+#ifndef WIFI_PASSWORD_2
+#define WIFI_PASSWORD_2 ""
 #endif
 #ifndef KOMARI_URL
 #define KOMARI_URL ""
@@ -99,7 +106,12 @@ static uint32_t lastOkMs = 0;
 static String savedUuid;
 
 // 生效中的配置：NVS（配网页面保存的）优先，其次是 config.h
-static String cfgSsid, cfgPass, cfgUrl, cfgKey;
+struct WifiProfile {
+  String ssid, pass;
+};
+static WifiProfile cfgWifi[2];
+static String cfgUrl, cfgKey;
+static void stopPriorityScan();
 
 static TFT_eSPI tft;
 static TFT_eSprite spr(&tft);
@@ -472,6 +484,31 @@ static void drawMessage(const String &title, const String &sub) {
   spr.pushSprite(0, 0);
 }
 
+// 与确认预览相同的 10x8 灰度图标：家庭 WiFi / 手机热点，无边框、无数字。
+static void drawWifiIndicator(int x, int y) {
+  static const uint8_t icon[2][80] = {
+    {0, 17, 153, 221, 237, 237, 221, 153, 17, 0, 77, 213, 149, 73, 76, 76, 73, 149, 213, 77, 223, 81, 85, 206, 213, 213, 206, 85, 81, 223, 5, 126, 227, 74, 77, 77, 74, 227, 126, 5, 0, 70, 62, 181, 227, 227, 181, 62, 70, 0, 4, 0, 73, 147, 1, 0, 147, 73, 0, 4, 0, 2, 0, 0, 143, 157, 0, 0, 3, 0, 0, 0, 4, 4, 197, 215, 4, 3, 0, 0},
+    {43, 210, 237, 241, 242, 238, 199, 28, 5, 2, 210, 128, 26, 13, 7, 7, 142, 180, 0, 3, 235, 6, 0, 75, 175, 184, 50, 229, 127, 0, 238, 33, 72, 229, 97, 84, 60, 217, 202, 146, 114, 209, 221, 76, 65, 94, 214, 118, 14, 236, 0, 86, 241, 51, 149, 175, 90, 0, 10, 233, 6, 0, 125, 195, 23, 7, 10, 29, 144, 191, 1, 5, 5, 159, 234, 241, 241, 231, 193, 30}
+  };
+  int profile = -1;
+  if (WiFi.status() == WL_CONNECTED) {
+    const String ssid = WiFi.SSID();
+    if (ssid == cfgWifi[0].ssid) profile = 0;
+    else if (!cfgWifi[1].ssid.isEmpty() && ssid == cfgWifi[1].ssid) profile = 1;
+  }
+  if (profile < 0) {
+    spr.drawFastHLine(x + 2, y + 4, 6, C_DIM);
+    return;
+  }
+  for (int i = 0; i < 80; ++i) {
+    const uint16_t a = icon[profile][i];
+    const uint16_t color = (((C_DIM >> 11) * a / 255) << 11) |
+                           ((((C_DIM >> 5) & 63) * a / 255) << 5) |
+                           ((C_DIM & 31) * a / 255);
+    spr.drawPixel(x + i % 10, y + i / 10, color);
+  }
+}
+
 static void drawDashboard() {
   xSemaphoreTake(dataMutex, portMAX_DELAY);
   if (nodes.empty()) {
@@ -499,7 +536,9 @@ static void drawDashboard() {
   char page[12];
   snprintf(page, sizeof page, "%d/%d", idx + 1, total);
   text(page, clockX, 7, C_PAGE, TR_DATUM, F_SMALL);
-  int titleW = clockX - textW(page, F_SMALL) - 10 - L;
+  const int wifiRight = clockX - textW(page, F_SMALL) - 8;
+  drawWifiIndicator(wifiRight - 10, 11);
+  int titleW = wifiRight - 10 - 8 - L;
   drawMarquee(nameMarquee, n.name, L, 6, titleW, C_FG);
 
   // ---- 第二行：CPU 型号（滚动）/ 在线 / 到期 ----
@@ -557,6 +596,7 @@ static void drawDashboard() {
   tx += 76;
   arrow(tx, 151, false, C_DIM);
   text(fmtBytes(n.totalUp), tx + 10, 151, C_DIM);
+
 
   spr.drawFastVLine(panelX - 4, 104, 62, C_FAINT);
   text("PING", panelX + 4, 112, C_DIM);
@@ -640,6 +680,7 @@ static uint32_t screenOffAt = 0;
 static void setScreenOff(bool off) {
   screenOff = off;
   if (off) {
+    stopPriorityScan();
     screenOffAt = millis();
     netPaused = true;
     ledcWrite(0, 0);
@@ -692,11 +733,26 @@ static String prefOr(const char *key, const char *def) {
 }
 
 static void loadConfig() {
-  cfgSsid = prefOr("wifi_ssid", WIFI_SSID);
-  cfgPass = prefOr("wifi_pass", WIFI_PASSWORD);
+  // 单个 JSON 值保存两组凭据，避免掉电时只更新了其中一部分。
+  JsonDocument wifi;
+  bool loaded = !deserializeJson(wifi, prefs.getString("wifi_profiles", ""));
+  JsonArray profiles = wifi.as<JsonArray>();
+  loaded = loaded && profiles.size() == 2;
+  for (int i = 0; loaded && i < 2; i++)
+    loaded = profiles[i]["ssid"].is<String>() && profiles[i]["pass"].is<String>();
+  if (loaded) {
+    for (int i = 0; i < 2; i++) {
+      cfgWifi[i].ssid = profiles[i]["ssid"].as<String>();
+      cfgWifi[i].pass = profiles[i]["pass"].as<String>();
+    }
+  } else {
+    // 升级前保存的单 WiFi 继续作为优先网络使用。
+    cfgWifi[0] = {prefOr("wifi_ssid", WIFI_SSID), prefOr("wifi_pass", WIFI_PASSWORD)};
+    cfgWifi[1] = {WIFI_SSID_2, WIFI_PASSWORD_2};
+    if (cfgWifi[0].ssid == "your-wifi") cfgWifi[0] = {};
+  }
   cfgUrl = prefOr("url", KOMARI_URL);
   cfgKey = prefOr("key", KOMARI_API_KEY);
-  if (cfgSsid == "your-wifi") cfgSsid = "";  // config.example.h 的占位值
   while (cfgUrl.endsWith("/")) cfgUrl.remove(cfgUrl.length() - 1);
 }
 
@@ -716,22 +772,30 @@ main{max-width:420px;margin:0 auto;padding:20px 16px}
 h1{font-size:20px;margin:0 0 4px}p.s{color:#888;margin:0 0 20px;font-size:14px}
 label{display:block;margin:16px 0 6px;color:#aaa;font-size:14px}
 select,input[type=text],input[type=password],input[type=url]{width:100%;box-sizing:border-box;padding:12px;border:1px solid #333;border-radius:8px;background:#1c1c1c;color:#eee;font-size:16px}
-.row{display:flex;gap:8px}.row select{flex:1}
+.row{display:flex;gap:8px}.row select{flex:1;min-width:0}
 button{padding:12px 14px;border:0;border-radius:8px;background:#333;color:#eee;font-size:16px}
 button.go{width:100%;margin-top:24px;background:#3a7bd5;font-weight:600}
 .chk{display:flex;align-items:center;gap:6px;margin-top:8px;color:#aaa;font-size:14px}
 details{margin-top:20px;border-top:1px solid #222;padding-top:12px}summary{color:#aaa}
-#m{display:none;margin-top:8px}
+.manual{display:none;margin-top:8px}
 </style></head><body><main>
-<h1>Komari 副屏配网</h1><p class="s">选择 WiFi 并输入密码，保存后设备会自动重启（仅支持 2.4GHz）</p>
+<h1>Komari 副屏配网</h1><p class="s">先连接优先网络，失败后连接备用网络。每个网络尝试约 20 秒，仅支持 2.4GHz。</p>
 <form method="POST" action="/save">
-<label>WiFi</label>
-<div class="row"><select id="s" name="ssid" onchange="sel()"><option>扫描中…</option></select>
+<label for="s">优先 WiFi（家庭网络）</label>
+<div class="row"><select id="s" name="ssid" onchange="sel(0)"><option value="">扫描中…</option></select>
 <button type="button" onclick="scan(1)">刷新</button></div>
-<input type="text" id="m" name="manual" placeholder="手动输入 WiFi 名称">
-<label>密码</label>
+<input type="text" class="manual" id="m" name="manual" placeholder="手动输入优先 WiFi 名称">
+<label for="p">优先 WiFi 密码</label>
 <input type="password" id="p" name="pass" autocomplete="off">
-<div class="chk"><input type="checkbox" id="sp" onclick="p.type=this.checked?'text':'password'"><label for="sp" style="margin:0">显示密码</label></div>
+<div class="chk"><input type="checkbox" id="sp" onclick="document.getElementById('p').type=this.checked?'text':'password'"><label for="sp" style="margin:0">显示密码</label></div>
+<div class="chk"><input type="checkbox" name="open" id="open" value="1"><label for="open" style="margin:0">开放网络（清除该网络密码）</label></div>
+<label for="s2">热点（可留空）</label>
+<select id="s2" name="ssid2" onchange="sel(1)"><option value="">扫描中…</option></select>
+<input type="text" class="manual" id="m2" name="manual2" placeholder="手动输入手机热点名称">
+<label for="p2">备用 WiFi 密码</label>
+<input type="password" id="p2" name="pass2" autocomplete="off">
+<div class="chk"><input type="checkbox" id="sp2" onclick="document.getElementById('p2').type=this.checked?'text':'password'"><label for="sp2" style="margin:0">显示密码</label></div>
+<div class="chk"><input type="checkbox" name="open2" id="open2" value="1"><label for="open2" style="margin:0">开放网络（清除该网络密码）</label></div>
 <details id="k"><summary>Komari 面板设置</summary>
 <label>面板地址</label><input type="url" name="url" id="u" placeholder="https://status.example.com">
 <label>API Key</label><input type="password" name="key" id="key" autocomplete="off">
@@ -739,21 +803,41 @@ details{margin-top:20px;border-top:1px solid #222;padding-top:12px}summary{color
 </details>
 <button class="go">保存并重启</button>
 </form></main><script>
-const C=%CFG%,s=document.getElementById('s'),m=document.getElementById('m'),p=document.getElementById('p');
+const C=%CFG%;
+const slots=[['s','m','p'],['s2','m2','p2']].map(ids=>ids.map(id=>document.getElementById(id)));
 document.getElementById('u').value=C.url;
 document.getElementById('key').placeholder=C.hasKey?'已保存，留空则不修改':'公开站点可留空';
 if(!C.url)document.getElementById('k').open=true;
 function bars(r){return r>-55?'▂▄▆█':r>-67?'▂▄▆':r>-78?'▂▄':'▂'}
-function sel(){const o=s.value==='__manual__';m.style.display=o?'block':'none';
-p.placeholder=(!o&&s.value===C.ssid&&C.ssid)?'已保存，留空则不修改':(s.selectedOptions[0]&&s.selectedOptions[0].dataset.open?'开放网络，无需密码':'')}
-function fill(list){s.innerHTML='';let hit=false;
-for(const n of list){const o=document.createElement('option');o.value=n.s;
-o.textContent=n.s+'  '+bars(n.r)+(n.l?'  🔒':'');if(!n.l)o.dataset.open=1;
-if(n.s===C.ssid){o.selected=true;hit=true}s.appendChild(o)}
-const o=document.createElement('option');o.value='__manual__';o.textContent='其他网络（手动输入）…';s.appendChild(o);
-if(!hit&&C.ssid){o.selected=true;m.value=C.ssid}else if(!list.length)o.selected=true;sel()}
-function scan(r){s.innerHTML='<option>扫描中…</option>';fetch('/scan'+(r?'?refresh=1':'')).then(x=>x.json()).then(fill).catch(()=>fill([]))}
-scan(0);
+function sel(i){
+  const [s,m,p]=slots[i],manual=s.value==='__manual__';
+  m.style.display=manual?'block':'none';
+  const ssid=manual?m.value:s.value;
+  p.placeholder=C.wifi.some(n=>n.ssid===ssid&&n.hasPass)?'已保存，留空则不修改':'';
+}
+slots.forEach((slot,i)=>slot[1].addEventListener('input',()=>sel(i)));
+function fillSlot(i,list,current){
+  const [s,m]=slots[i];s.innerHTML='';
+  if(i===1){const o=document.createElement('option');o.value='';o.textContent='不使用热点';s.appendChild(o)}
+  let hit=false;
+  for(const n of list){
+    const o=document.createElement('option');o.value=n.s;
+    o.textContent=n.s+'  '+bars(n.r)+(n.l?'  🔒':'');
+    if(n.s===current){o.selected=true;hit=true}s.appendChild(o);
+  }
+  const o=document.createElement('option');o.value='__manual__';o.textContent='其他网络（手动输入）…';s.appendChild(o);
+  if(!hit&&current){o.selected=true;m.value=current}
+  else if(!current&&i===1)s.value='';
+  else if(!list.length)o.selected=true;
+  sel(i);
+}
+function scan(refresh){
+  // 刷新扫描列表时保留用户尚未保存的选择。
+  const current=slots.map(([s,m],i)=>refresh?(s.value==='__manual__'?m.value:s.value):C.wifi[i].ssid);
+  fetch('/scan'+(refresh?'?refresh=1':'')).then(x=>x.json()).then(list=>slots.forEach((_,i)=>fillSlot(i,list,current[i])))
+    .catch(()=>slots.forEach((_,i)=>fillSlot(i,[],current[i])));
+}
+scan(false);
 </script></body></html>)HTML";
 
 static void scanWifi() {
@@ -803,7 +887,12 @@ static void sendPage(const String &title, const String &msg) {
 
 static void handleRoot() {
   JsonDocument cfg;
-  cfg["ssid"] = cfgSsid;
+  JsonArray wifi = cfg["wifi"].to<JsonArray>();
+  for (const WifiProfile &profile : cfgWifi) {
+    JsonObject entry = wifi.add<JsonObject>();
+    entry["ssid"] = profile.ssid;
+    entry["hasPass"] = !profile.pass.isEmpty();
+  }
   cfg["url"] = cfgUrl;
   cfg["hasKey"] = cfgKey.length() > 0;
   String json;
@@ -815,27 +904,59 @@ static void handleRoot() {
 }
 
 static void handleSave() {
-  String ssid = web.arg("ssid");
-  if (ssid == "__manual__") ssid = web.arg("manual");
-  String pass = web.arg("pass");
+  WifiProfile updated[2];
+  for (int i = 0; i < 2; i++) {
+    String suffix = i ? "2" : "";
+    // 兼容升级前已打开的配网页面，缺少第二组字段时保留备用配置。
+    if (i == 1 && !web.hasArg("ssid2")) {
+      updated[i] = cfgWifi[i];
+      continue;
+    }
+    String ssid = web.arg("ssid" + suffix);
+    if (ssid == "__manual__") ssid = web.arg("manual" + suffix);
+    String pass = web.arg("pass" + suffix);
+    if (ssid.isEmpty()) {
+      updated[i] = {};
+      continue;
+    }
+    if (ssid.length() > 32 || pass.length() > 64)
+      return sendPage("WiFi 名称或密码过长", "<a href='/'>返回</a>");
+    if (web.arg("open" + suffix) == "1") pass = "";
+    else if (pass.isEmpty()) {
+      for (const WifiProfile &saved : cfgWifi)
+        if (saved.ssid == ssid) { pass = saved.pass; break; }
+    }
+    updated[i] = {ssid, pass};
+  }
   String url = web.arg("url");
   url.trim();
   while (url.endsWith("/")) url.remove(url.length() - 1);
   String key = web.arg("key");
   key.trim();
 
-  if (ssid.isEmpty()) return sendPage("请选择 WiFi", "<a href='/'>返回</a>");
+  if (updated[0].ssid.isEmpty()) return sendPage("请选择优先 WiFi", "<a href='/'>返回</a>");
   if (url.length() && !url.startsWith("http://") && !url.startsWith("https://"))
     return sendPage("面板地址需要以 http:// 或 https:// 开头", "<a href='/'>返回</a>");
-  if (pass.isEmpty() && ssid == cfgSsid) pass = cfgPass;  // 同一个 WiFi 不重输密码
-
-  prefs.putString("wifi_ssid", ssid);
-  prefs.putString("wifi_pass", pass);
+  if (!updated[1].ssid.isEmpty() && updated[0].ssid == updated[1].ssid)
+    return sendPage("两个 WiFi 名称不能相同", "<a href='/'>返回</a>");
+  JsonDocument wifi;
+  JsonArray profiles = wifi.to<JsonArray>();
+  for (const WifiProfile &profile : updated) {
+    JsonObject entry = profiles.add<JsonObject>();
+    entry["ssid"] = profile.ssid;
+    entry["pass"] = profile.pass;
+  }
+  String json;
+  serializeJson(wifi, json);
+  if (prefs.putString("wifi_profiles", json) == 0) {
+    web.send(500, "text/plain; charset=utf-8", "保存 WiFi 失败，请重试");
+    return;
+  }
   if (url.length()) prefs.putString("url", url);
   if (web.arg("clearkey") == "1") prefs.putString("key", "");
   else if (key.length()) prefs.putString("key", key);
 
-  sendPage("已保存", "设备正在重启并连接 <b>" + htmlEscape(ssid) + "</b>，可以关闭此页面。");
+  sendPage("已保存", "设备正在重启并连接 <b>" + htmlEscape(updated[0].ssid) + "</b>，可以关闭此页面。");
   restartAt = millis() + 1500;
 }
 
@@ -876,7 +997,7 @@ static void drawPortal(const String &reason) {
   if (clients > 0) {
     spr.fillRect(x, 145, 7, 7, C_OK);
     text("phone connected", x + 12, 139, C_OK, TL_DATUM, F_SMALL);
-  } else if (cfgSsid.length()) {
+  } else if (cfgWifi[0].ssid.length()) {
     text("KEY: retry WiFi", x, 139, C_DIM, TL_DATUM, F_SMALL);
   }
   spr.pushSprite(0, 0);
@@ -921,10 +1042,10 @@ static void drawPortal(const String &reason) {
     web.handleClient();
     if (WiFi.softAPgetStationNum() > 0) lastClient = millis();
     // 已配置过 WiFi（比如路由器临时断电）时，5 分钟没人连热点就重启重试
-    if (cfgSsid.length() && millis() - lastClient > 5 * 60 * 1000) ESP.restart();
+    if (cfgWifi[0].ssid.length() && millis() - lastClient > 5 * 60 * 1000) ESP.restart();
     if (restartAt && millis() > restartAt) ESP.restart();
     int ep = pollButton(btnPrev);
-    if (ep == 1 && cfgSsid.length()) ESP.restart();
+    if (ep == 1 && cfgWifi[0].ssid.length()) ESP.restart();
     if (ep == 2) powerOff();
     pollButton(btnNext);
     if (millis() - lastDraw > 500) {
@@ -933,6 +1054,110 @@ static void drawPortal(const String &reason) {
     }
     delay(2);
   }
+}
+
+// 只由主循环管理连接与后台扫描；息屏期间暂停优先网络检查。
+static const uint32_t PRIORITY_CHECK_MS = 5 * 60 * 1000UL;
+static int wifiAttempt = -1;
+static uint32_t wifiAttemptAt = 0;
+static uint32_t priorityCheckAt = 0;
+static bool priorityScanRunning = false;
+
+// Arduino 2.0.17 的 scanNetworks 未清零 wifi_scan_config_t，并用驻留时间推算超时。
+// 显式初始化后台扫描参数，沿用 Arduino 的事件/结果缓存，避免与其扫描完成处理争用。
+class PriorityWifiScan : public WiFiScanClass, public WiFiGenericClass {
+ public:
+  static int start() {
+    if (getStatusBits() & WIFI_SCANNING_BIT) return WIFI_SCAN_FAILED;
+    WiFi.scanDelete();
+    wifi_scan_config_t config = {};
+    config.show_hidden = true;
+    config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    config.scan_time.active.min = 40;
+    config.scan_time.active.max = 80;
+    config.home_chan_dwell_time = 30;
+    _scanAsync = true;
+    _scanTimeout = 15000;
+    _scanStarted = millis();
+    if (!_scanStarted) ++_scanStarted;
+    clearStatusBits(WIFI_SCAN_DONE_BIT);
+    setStatusBits(WIFI_SCANNING_BIT);
+    esp_err_t err = esp_wifi_scan_start(&config, false);
+    if (err == ESP_OK) return WIFI_SCAN_RUNNING;
+    clearStatusBits(WIFI_SCANNING_BIT);
+    _scanStarted = 0;
+    return WIFI_SCAN_FAILED;
+  }
+  static void cancel() {
+    esp_wifi_scan_stop();
+    clearStatusBits(WIFI_SCANNING_BIT | WIFI_SCAN_DONE_BIT);
+    _scanStarted = 0;
+    WiFi.scanDelete();
+  }
+};
+
+static void stopPriorityScan() {
+  if (!priorityScanRunning) return;
+  PriorityWifiScan::cancel();
+  priorityScanRunning = false;
+  priorityCheckAt = millis();
+}
+
+static void beginWifiAttempt() {
+  stopPriorityScan();
+  WiFi.disconnect();
+  WiFi.begin(cfgWifi[wifiAttempt].ssid.c_str(), cfgWifi[wifiAttempt].pass.c_str());
+  wifiAttemptAt = millis();
+}
+
+static void checkPriorityWifi() {
+  if (!priorityScanRunning) {
+    if (millis() - priorityCheckAt < PRIORITY_CHECK_MS) return;
+    priorityCheckAt = millis();
+    // 异步扫描所有信道并匹配家庭 SSID，不主动断开当前热点连接。
+    int result = PriorityWifiScan::start();
+    priorityScanRunning = result != WIFI_SCAN_FAILED;
+    return;
+  }
+  int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_RUNNING) return;
+  if (count == WIFI_SCAN_FAILED) {
+    stopPriorityScan();
+    return;
+  }
+  bool found = false;
+  for (int i = 0; i < count; i++)
+    if (WiFi.SSID(i) == cfgWifi[0].ssid) found = true;
+  WiFi.scanDelete();
+  priorityScanRunning = false;
+  priorityCheckAt = millis();
+  if (found) {
+    wifiAttempt = 0;
+    beginWifiAttempt();
+  }
+}
+
+static bool maintainWifi() {
+  // 切换后可能短暂收到旧连接状态，只有目标 SSID 连上才结束本次尝试。
+  if (WiFi.status() == WL_CONNECTED &&
+      (wifiAttempt < 0 || WiFi.SSID() == cfgWifi[wifiAttempt].ssid)) {
+    if (wifiAttempt >= 0) priorityCheckAt = millis();
+    wifiAttempt = -1;
+    if (WiFi.SSID() == cfgWifi[0].ssid) {
+      stopPriorityScan();
+      priorityCheckAt = millis();
+    } else {
+      checkPriorityWifi();
+    }
+    return true;
+  }
+  stopPriorityScan();
+  if (wifiAttempt >= 0 && millis() - wifiAttemptAt < 20000) return true;
+  ++wifiAttempt;
+  while (wifiAttempt < 2 && cfgWifi[wifiAttempt].ssid.isEmpty()) ++wifiAttempt;
+  if (wifiAttempt == 2) return false;
+  beginWifiAttempt();
+  return true;
 }
 
 // ---------------- 入口 ----------------
@@ -982,24 +1207,20 @@ void setup() {
     prefs.putBool("portal", false);
     runPortal("Setup requested");
   }
-  if (cfgSsid.isEmpty()) runPortal("No WiFi configured");
+  if (cfgWifi[0].ssid.isEmpty()) runPortal("No WiFi configured");
 
-  drawMessage("WiFi", "connecting " + cfgSsid);
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
-  uint32_t t0 = millis();
+  WiFi.setAutoReconnect(false);  // 由顺序连接逻辑统一重试。
+  uint32_t held = 0;
   while (WiFi.status() != WL_CONNECTED) {
-    delay(200);
-    // 连不上（密码错、WiFi 不在了）就进入配网；连接中长按 BOOT 也可以直接进入
-    if (millis() - t0 > 20000) runPortal("Can't connect: " + cfgSsid);
-    if (digitalRead(PIN_BTN_NEXT) == LOW && millis() - t0 > 500) {
-      uint32_t held = millis();
-      while (digitalRead(PIN_BTN_NEXT) == LOW) {
-        if (millis() - held > 3000) runPortal("Setup requested");
-        delay(10);
-      }
-    }
+    if (!maintainWifi()) runPortal("Can't connect saved WiFi");
+    if (wifiAttempt >= 0 && wifiAttempt < 2)
+      drawMessage("WiFi", "connecting " + cfgWifi[wifiAttempt].ssid);
+    if (digitalRead(PIN_BTN_NEXT) == LOW) {
+      if (!held) held = millis();
+      if (millis() - held > 3000) runPortal("Setup requested");
+    } else held = 0;
+    delay(100);
   }
   configTzTime(TIMEZONE, "ntp.aliyun.com", "pool.ntp.org", "time.cloudflare.com");
   drawMessage("Komari", WiFi.localIP().toString());
@@ -1056,6 +1277,12 @@ void loop() {
   if (ep == 3) {  // 按住 KEY 0.7 秒再松开：切换亮度
     setBrightness(brightnessIdx + 1);
     prefs.putUChar("bl", brightnessIdx);
+  }
+
+  if (!maintainWifi()) {
+    // 两组网络都失败后重启进入配网，避免与仍在运行的 RPC 线程争用 WiFi。
+    prefs.putBool("portal", true);
+    ESP.restart();
   }
 
   static uint32_t lastFrame = 0;

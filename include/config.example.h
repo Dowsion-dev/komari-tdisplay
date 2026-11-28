@@ -5,6 +5,9 @@
 // 可以留空：开机后进入屏幕配网，用手机选择 WiFi 并输入密码
 #define WIFI_SSID      ""
 #define WIFI_PASSWORD  ""
+// 备用 WiFi：优先网络连接失败后尝试，可以留空
+#define WIFI_SSID_2    ""
+#define WIFI_PASSWORD_2 ""
 
 // ---- Komari ----
 // 面板地址，不要以 / 结尾。http:// 和 https:// 都可以
